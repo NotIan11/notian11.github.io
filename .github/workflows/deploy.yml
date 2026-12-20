@@ -26,8 +26,9 @@ jobs:
       - run: npm ci
       - run: npm run build
         env:
-          # The site is served from https://<user>.github.io/<repository>/
-          NEXT_PUBLIC_BASE_PATH: /${{ github.event.repository.name }}
+          # A repository named <user>.github.io is served from the root of that
+          # address; any other repository is served from /<repository>.
+          NEXT_PUBLIC_BASE_PATH: ${{ !endsWith(github.event.repository.name, '.github.io') && format('/{0}', github.event.repository.name) || '' }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: out
