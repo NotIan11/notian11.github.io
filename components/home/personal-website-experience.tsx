@@ -1,17 +1,15 @@
 "use client";
 
-import Image from "next/image";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { useEffect, useMemo, useRef, useState, type SVGProps } from "react";
+import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "framer-motion";
 import clsx from "clsx";
 import * as THREE from "three";
-import { events } from "@/data/events";
 import { getJourneyStops } from "@/lib/events";
-import { clampLatitude, latLngToVector, wrapLongitude } from "@/lib/geo";
-import { EventItem, JourneyStop } from "@/types/content";
+import { clampLatitude, latLngToVector } from "@/lib/geo";
+import { JourneyStop } from "@/types/content";
 import { GlobeScene } from "@/components/home/scene/globe-scene";
 
-type ExperienceMode = "hero" | "chronology" | "contact";
+type ExperienceMode = "hero" | "chronology";
 
 type RotationTarget = {
   latitude: number;
@@ -25,6 +23,12 @@ type TravelTransition = {
   progress: number;
 };
 
+type ArcLeg = {
+  id: string;
+  from: { latitude: number; longitude: number };
+  to: { latitude: number; longitude: number };
+};
+
 type TravelFrame = {
   distance: number;
   scale: number;
@@ -35,27 +39,25 @@ function clamp01(value: number) {
 }
 
 const LAYOUT = {
-  heroScale: 0.78,
+  heroScale: 0.82,
   journeyScale: 1.02,
   travelScale: 0.94,
-  contactScale: 0.72,
-  heroDistance: 6.4,
-  stopDistance: 3.55,
-  travelDistance: 4.45,
-  projectionRadiusRatio: 0.78,
-  travelDurationMs: 1280,
+  heroDistance: 6.0,
+  stopDistance: 4.0,
+  travelDistance: 5.0,
+  travelDurationMs: 1000,
   travelPathHoldMs: 180,
-  satelliteOrbitSpeed: 0.0018,
 } as const;
+
+// Matches MARKER_RADIUS in globe-scene so the focus solver projects markers
+// exactly where they render.
+const FOCUS_MARKER_RADIUS = 1.294;
 
 const JOURNEY_CARD_LAYOUT = {
   desktopBreakpoint: 768,
-  largeDesktopBreakpoint: 1024,
-  desktopRightInset: 32,
-  mediumMaxWidthRem: 48,
-  mediumWidthRatio: 0.52,
-  largeMaxWidthRem: 54,
-  largeWidthRatio: 0.5,
+  desktopRightInset: 40,
+  maxWidthRem: 32,
+  widthRatio: 0.46,
 } as const;
 
 const FLIGHT_PATH_LAYOUT = {
@@ -68,17 +70,12 @@ const FLIGHT_PATH_LAYOUT = {
 } as const;
 
 const INITIAL_ROTATION: RotationTarget = {
-  latitude: 18,
-  longitude: -112,
+  latitude: 16,
+  longitude: -96,
   distance: LAYOUT.heroDistance,
 };
 
-const CONTACT_LINKS = [
-  { label: "Email", value: "iankim@caltech.edu", href: "mailto:iankim@caltech.edu" },
-  { label: "LinkedIn", value: "linkedin.com/in/ian-kim", href: "https://www.linkedin.com/in/ian-kim-891188306/" },
-  { label: "GitHub", value: "github.com/iankim", href: "https://github.com/NotIan11" },
-  { label: "Resume / CV", value: "Coming soon", href: "#" },
-];
+const EASE = [0.22, 1, 0.36, 1] as const;
 
 function formatDateRange(item: { startDate: string; endDate?: string; present?: boolean }) {
   const start = new Date(item.startDate).toLocaleDateString("en-US", {
@@ -87,7 +84,7 @@ function formatDateRange(item: { startDate: string; endDate?: string; present?: 
   });
 
   if (item.present) {
-    return `${start} - Present`;
+    return `${start} — Present`;
   }
 
   if (!item.endDate) {
@@ -99,12 +96,16 @@ function formatDateRange(item: { startDate: string; endDate?: string; present?: 
     year: "numeric",
   });
 
-  return `${start} - ${end}`;
+  return `${start} — ${end}`;
 }
 
 function formatCoordinate(value: number, positive: string, negative: string) {
   const direction = value >= 0 ? positive : negative;
-  return `${Math.abs(value).toFixed(4)}° ${direction}`;
+  return `${Math.abs(value).toFixed(2)}° ${direction}`;
+}
+
+function cityOf(stop: JourneyStop) {
+  return stop.locationName.split(",")[0].trim();
 }
 
 function getRotationForStop(stop: JourneyStop): RotationTarget {
@@ -121,17 +122,17 @@ function getJourneyCardLeftEdge(viewportWidth: number) {
   }
 
   const rem = 16;
-  const width =
-    viewportWidth >= JOURNEY_CARD_LAYOUT.largeDesktopBreakpoint
-      ? Math.min(JOURNEY_CARD_LAYOUT.largeMaxWidthRem * rem, viewportWidth * JOURNEY_CARD_LAYOUT.largeWidthRatio)
-      : Math.min(
-          JOURNEY_CARD_LAYOUT.mediumMaxWidthRem * rem,
-          viewportWidth * JOURNEY_CARD_LAYOUT.mediumWidthRatio,
-        );
+  const width = Math.min(
+    JOURNEY_CARD_LAYOUT.maxWidthRem * rem,
+    viewportWidth * JOURNEY_CARD_LAYOUT.widthRatio,
+  );
 
   return viewportWidth - JOURNEY_CARD_LAYOUT.desktopRightInset - width;
 }
 
+// Projects a lat/long marker to screen space using the *same* perspective camera
+// and group transform the renderer uses, so the focus solver lands the active
+// stop exactly where the marker actually appears.
 function getProjectedPointForRotation(
   latitude: number,
   longitude: number,
@@ -141,28 +142,33 @@ function getProjectedPointForRotation(
   scale: number,
   size: { width: number; height: number },
 ) {
-  const projectionRadius =
-    Math.min(size.width, size.height) *
-    ((LAYOUT.projectionRadiusRatio * scale) / Math.max(distance, 0.001));
-  const vector = latLngToVector(latitude, longitude, 1);
-  const yaw = (-(rotationLongitude + 90) * Math.PI) / 180;
-  const pitch = (rotationLatitude * Math.PI) / 180;
+  const camera = new THREE.PerspectiveCamera(
+    FLIGHT_PATH_LAYOUT.cameraFov,
+    size.width / Math.max(size.height, 1),
+    0.1,
+    100,
+  );
+  camera.position.set(0, 0, distance);
+  camera.lookAt(0, 0, 0);
+  camera.updateMatrixWorld();
+  camera.updateProjectionMatrix();
 
-  const cosYaw = Math.cos(yaw);
-  const sinYaw = Math.sin(yaw);
-  const cosPitch = Math.cos(pitch);
-  const sinPitch = Math.sin(pitch);
-
-  const x1 = vector.x * cosYaw + vector.z * sinYaw;
-  const z1 = -vector.x * sinYaw + vector.z * cosYaw;
-  const y1 = vector.y;
-  const y2 = y1 * cosPitch - z1 * sinPitch;
-  const z2 = y1 * sinPitch + z1 * cosPitch;
+  const rotationEuler = new THREE.Euler(
+    THREE.MathUtils.degToRad(rotationLatitude),
+    THREE.MathUtils.degToRad(-(rotationLongitude + 90)),
+    0,
+    "XYZ",
+  );
+  const base = latLngToVector(latitude, longitude, FOCUS_MARKER_RADIUS);
+  const world = new THREE.Vector3(base.x, base.y, base.z)
+    .multiplyScalar(scale)
+    .applyEuler(rotationEuler);
+  const projected = world.clone().project(camera);
 
   return {
-    x: size.width / 2 + x1 * projectionRadius,
-    y: size.height / 2 - y2 * projectionRadius,
-    visible: z2 > -0.16,
+    x: ((projected.x + 1) / 2) * size.width,
+    y: ((1 - projected.y) / 2) * size.height,
+    visible: world.z > -0.2,
   };
 }
 
@@ -212,7 +218,11 @@ function getRotationForStopFocus(
       break;
     }
 
-    solvedLongitude -= error / derivative;
+    const next = solvedLongitude - error / derivative;
+    if (!Number.isFinite(next)) {
+      break;
+    }
+    solvedLongitude = next;
   }
 
   return {
@@ -461,6 +471,195 @@ function useViewportSize() {
   return size;
 }
 
+function MailIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <rect x="2.5" y="4.5" width="19" height="15" rx="2.5" />
+      <path d="m3.5 6.5 8.5 6 8.5-6" />
+    </svg>
+  );
+}
+
+function LinkedInIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <path d="M16 8a6 6 0 0 1 6 6v7h-4v-7a2 2 0 0 0-4 0v7h-4v-11h4v1.5A4.5 4.5 0 0 1 16 8z" />
+      <rect x="2" y="9" width="4" height="11" />
+      <circle cx="4" cy="4.5" r="1.6" />
+    </svg>
+  );
+}
+
+function GitHubIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12 12 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21" />
+    </svg>
+  );
+}
+
+const SOCIAL_LINKS = [
+  { label: "Email", href: "mailto:ikim3@caltech.edu", Icon: MailIcon },
+  { label: "LinkedIn", href: "https://www.linkedin.com/in/ian-kim-891188306/", Icon: LinkedInIcon },
+  { label: "GitHub", href: "https://github.com/NotIan11", Icon: GitHubIcon },
+];
+
+function SocialLinks() {
+  return (
+    <div className="pointer-events-auto flex items-center gap-1">
+      {SOCIAL_LINKS.map(({ label, href, Icon }) => {
+        const external = href.startsWith("http");
+        return (
+          <a
+            key={label}
+            href={href}
+            target={external ? "_blank" : undefined}
+            rel={external ? "noreferrer" : undefined}
+            aria-label={label}
+            title={label}
+            className="group inline-flex h-10 w-10 items-center justify-center rounded-full text-muted transition-colors duration-200 hover:bg-white/[0.05] hover:text-ink"
+          >
+            <Icon className="h-[18px] w-[18px] transition-transform duration-200 group-hover:-translate-y-px" />
+          </a>
+        );
+      })}
+    </div>
+  );
+}
+
+function TopBar({
+  mode,
+  onHome,
+}: {
+  mode: ExperienceMode;
+  onHome: () => void;
+}) {
+  return (
+    <div className="pointer-events-none absolute inset-x-0 top-0 z-40 flex items-center justify-between px-6 pt-5 md:px-12 md:pt-7">
+      <AnimatePresence>
+        {mode !== "hero" ? (
+          <motion.button
+            key="wordmark"
+            type="button"
+            onClick={onHome}
+            initial={{ opacity: 0, y: -6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.32, ease: EASE }}
+            className="pointer-events-auto font-serif text-2xl leading-none text-ink/90 transition-colors hover:text-ink"
+          >
+            Ian Kim
+          </motion.button>
+        ) : (
+          <span key="spacer" />
+        )}
+      </AnimatePresence>
+
+      <SocialLinks />
+    </div>
+  );
+}
+
+function ChronologyRail({
+  stops,
+  currentIndex,
+  onSelect,
+  visible,
+}: {
+  stops: JourneyStop[];
+  currentIndex: number;
+  onSelect: (index: number) => void;
+  visible: boolean;
+}) {
+  return (
+    <AnimatePresence>
+      {visible ? (
+        <motion.nav
+          key="chronology-rail"
+          initial={{ opacity: 0, x: -10 }}
+          animate={{ opacity: 1, x: 0 }}
+          exit={{ opacity: 0, x: -10 }}
+          transition={{ duration: 0.4, ease: EASE }}
+          className="pointer-events-auto absolute left-8 top-1/2 z-30 hidden -translate-y-1/2 md:block"
+        >
+          <div className="relative flex flex-col gap-6">
+            <span className="absolute left-[3.5px] top-1.5 bottom-1.5 w-px bg-line" />
+            {stops.map((stop, idx) => {
+              const isActive = idx === currentIndex;
+              return (
+                <button
+                  key={stop.id}
+                  type="button"
+                  onClick={() => onSelect(idx)}
+                  className="group relative flex items-center gap-3.5 text-left"
+                  aria-label={`Go to ${cityOf(stop)}`}
+                >
+                  <span
+                    className={clsx(
+                      "relative z-10 h-2 w-2 rounded-full border transition-colors duration-200",
+                      isActive
+                        ? "border-accent bg-accent"
+                        : "border-white/30 bg-canvas group-hover:border-white/60",
+                    )}
+                  />
+                  <span className="flex items-baseline gap-2">
+                    <span
+                      className={clsx(
+                        "font-mono text-[0.7rem] transition-colors",
+                        isActive ? "text-accent" : "text-faint",
+                      )}
+                    >
+                      {String(idx + 1).padStart(2, "0")}
+                    </span>
+                    <span
+                      className={clsx(
+                        "text-xs transition-colors",
+                        isActive ? "text-ink" : "text-muted group-hover:text-ink",
+                      )}
+                    >
+                      {cityOf(stop)}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </motion.nav>
+      ) : null}
+    </AnimatePresence>
+  );
+}
+
+// The card is anchored to the bottom of the screen and grows upward with its
+// content. It's capped at the viewport height (minus room for the top bar); once
+// it hits that cap the body — between the pinned header and footer — scrolls.
 function JourneyCard({
   stop,
   index,
@@ -479,232 +678,100 @@ function JourneyCard({
   return (
     <motion.aside
       key={stop.id}
-      initial={{ opacity: 0, y: 30 }}
+      initial={{ opacity: 0, y: 18 }}
       animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: 20 }}
-      transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1] }}
-      className="absolute inset-x-4 bottom-4 z-40 flex max-h-[calc(100vh-1.5rem)] flex-col overflow-hidden rounded-[2rem] border border-white/12 bg-black/55 shadow-card backdrop-blur-xl md:inset-x-auto md:bottom-8 md:right-8 md:w-[min(48rem,52vw)] md:max-h-[calc(100vh-4rem)] lg:w-[min(54rem,50vw)]"
+      exit={{ opacity: 0, y: 12 }}
+      transition={{ duration: 0.34, ease: EASE }}
+      className="glass-panel absolute inset-x-4 bottom-4 z-40 flex max-h-[calc(100dvh-6rem)] flex-col overflow-hidden rounded-[20px] shadow-card md:inset-x-auto md:bottom-8 md:right-10 md:w-[32rem] md:max-h-[calc(100dvh-7rem)]"
     >
-      <div className="flex items-start justify-between gap-4 border-b border-white/10 px-5 py-5 md:px-7 md:py-6">
-        <div className="flex min-w-0 items-start gap-4">
-          <div className="relative h-16 w-16 shrink-0 overflow-hidden rounded-2xl border border-white/10 bg-white/5">
-            <Image
-              src={stop.institutionLogo}
-              alt={stop.title}
-              fill
-              className="object-cover"
-              sizes="64px"
-            />
-          </div>
-          <div className="min-w-0">
-            <div className="text-[0.66rem] uppercase tracking-[0.28em] text-white/42">
-              Journey Stop {index + 1} / {total}
-            </div>
-            <h2 className="mt-2 text-3xl font-semibold text-white md:text-4xl">{stop.title}</h2>
-            <p className="mt-2 text-sm uppercase tracking-[0.2em] text-white/55">{stop.locationName}</p>
-            <p className="mt-2 text-sm text-white/64">{formatDateRange(stop)}</p>
-            <p className="mt-1 text-xs uppercase tracking-[0.18em] text-white/42">
-              {formatCoordinate(stop.latitude, "N", "S")} · {formatCoordinate(stop.longitude, "E", "W")}
-            </p>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={onExit}
-          className="shrink-0 rounded-full border border-white/12 px-3 py-2 text-[0.62rem] uppercase tracking-[0.22em] text-white/70 transition hover:border-white/24 hover:text-white"
-        >
-          Back
-        </button>
-      </div>
-
-      <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-5 md:px-7 md:py-6">
-        <div>
-          <div className="text-[0.66rem] uppercase tracking-[0.28em] text-white/42">Overview</div>
-          <p className="mt-3 text-base leading-8 text-white/74 md:text-lg">{stop.summary}</p>
-        </div>
-
-        <div className="space-y-4">
-          {stop.items.map((item) => (
-            <section
-              key={item.id}
-              className="rounded-[1.5rem] border border-white/10 bg-white/[0.04] p-4 md:p-5"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <div className="text-[0.62rem] uppercase tracking-[0.24em] text-white/42">
-                    {item.category}
-                  </div>
-                  <h3 className="mt-2 text-xl font-semibold text-white">{item.title}</h3>
-                  <p className="mt-1 text-sm text-white/60">{item.subtitle}</p>
-                </div>
-                <div className="text-right text-sm text-white/55">{formatDateRange(item)}</div>
-              </div>
-
-              <p className="mt-4 text-sm leading-7 text-white/72 md:text-base">{item.description}</p>
-
-              {item.achievements?.length ? (
-                <div className="mt-4 flex flex-wrap gap-2">
-                  {item.achievements.map((achievement) => (
-                    <span
-                      key={achievement}
-                      className="rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs tracking-[0.16em] text-white/72"
-                    >
-                      {achievement}
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-
-              {item.externalLink ? (
-                <a
-                  href={item.externalLink}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="mt-4 inline-flex items-center gap-2 text-xs uppercase tracking-[0.2em] text-white/80"
-                >
-                  Visit link
-                  <span aria-hidden="true">↗</span>
-                </a>
-              ) : null}
-            </section>
-          ))}
-        </div>
-
-        <div className="flex flex-wrap gap-3 border-t border-white/10 pt-2">
-          <button
-            type="button"
-            onClick={onPrevious}
-            className="rounded-full border border-white/12 px-4 py-3 text-xs uppercase tracking-[0.22em] text-white/78 transition hover:border-white/24"
-          >
-            Previous
-          </button>
-          <button
-            type="button"
-            onClick={onNext}
-            className="rounded-full border border-white/12 bg-white/8 px-4 py-3 text-xs uppercase tracking-[0.22em] text-white transition hover:border-white/24"
-          >
-            Next
-          </button>
-        </div>
-      </div>
-    </motion.aside>
-  );
-}
-
-function ContactPanel({ onClose }: { onClose: () => void }) {
-  const [copied, setCopied] = useState(false);
-  const [canScroll, setCanScroll] = useState(false);
-  const [atBottom, setAtBottom] = useState(false);
-  const scrollRef = useRef<HTMLDivElement>(null);
-
-  const syncScrollState = () => {
-    const node = scrollRef.current;
-    if (!node) {
-      return;
-    }
-
-    const nextCanScroll = node.scrollHeight - node.clientHeight > 12;
-    const nextAtBottom = node.scrollTop + node.clientHeight >= node.scrollHeight - 12;
-    setCanScroll(nextCanScroll);
-    setAtBottom(nextAtBottom);
-  };
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText("ian@example.com");
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      setCopied(false);
-    }
-  };
-
-  useEffect(() => {
-    syncScrollState();
-    window.addEventListener("resize", syncScrollState);
-    return () => window.removeEventListener("resize", syncScrollState);
-  }, []);
-
-  return (
-    <motion.section
-      initial={{ opacity: 0, y: 24 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: 18 }}
-      transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1] }}
-      className="absolute inset-x-4 bottom-5 z-40 rounded-[2rem] border border-white/12 bg-black/55 px-5 py-5 shadow-card backdrop-blur-xl md:inset-x-auto md:right-8 md:top-1/2 md:w-[min(26rem,34vw)] md:-translate-y-1/2 md:px-6 md:py-6"
-    >
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <div className="text-[0.68rem] uppercase tracking-[0.36em] text-white/45">
-            Contact Channel
-          </div>
-          <h2 className="mt-3 text-3xl font-semibold tracking-[0.04em] text-white">
-            Reach Ian
+      <header className="flex flex-none items-start justify-between gap-5 px-7 pt-7">
+        <div className="min-w-0">
+          <h2 className="font-serif text-[clamp(2rem,4vw,3rem)] leading-[1.0] tracking-[-0.015em] text-ink">
+            {stop.title}
           </h2>
+          <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm text-muted">
+            <span>{stop.locationName}</span>
+            <span className="text-faint">·</span>
+            <span className="font-mono text-[0.78rem]">{formatDateRange(stop)}</span>
+          </div>
+          <div className="mt-1.5 font-mono text-[0.7rem] text-faint">
+            {formatCoordinate(stop.latitude, "N", "S")} · {formatCoordinate(stop.longitude, "E", "W")}
+          </div>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-full border border-white/12 px-3 py-2 text-xs uppercase tracking-[0.24em] text-white/70 transition hover:border-white/25"
-        >
-          Close
-        </button>
-      </div>
-
-      <div
-        ref={scrollRef}
-        onScroll={syncScrollState}
-        className="relative mt-5 max-h-[min(18rem,42vh)] space-y-6 overflow-y-auto pr-2"
-      >
-        <p className="max-w-xl text-[0.98rem] leading-7 text-white/72">
-          Placeholder contact message. This panel is ready for a more personal note, collaboration
-          invite, or recruiter-facing call to action once real content is added.
-        </p>
-
-        <div className="grid gap-3">
-          {CONTACT_LINKS.map((link) => (
-            <a
-              key={link.label}
-              href={link.href}
-              target={link.href.startsWith("http") ? "_blank" : undefined}
-              rel={link.href.startsWith("http") ? "noreferrer" : undefined}
-              className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/5 px-4 py-4 transition hover:border-white/20 hover:bg-white/7"
-            >
-              <span className="text-sm uppercase tracking-[0.24em] text-white/45">{link.label}</span>
-              <span className="text-sm text-white/82">{link.value}</span>
-            </a>
-          ))}
-        </div>
-
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="rounded-full border border-white/14 px-4 py-3 text-xs uppercase tracking-[0.3em] text-white/72 transition hover:border-white/24"
-        >
-          {copied ? "Email copied" : "Copy Email"}
-        </button>
-      </div>
-
-      <AnimatePresence>
-        {canScroll && !atBottom ? (
-          <motion.button
+        <div className="flex shrink-0 flex-col items-end gap-3">
+          <span className="font-mono text-[0.7rem] text-faint">
+            {String(index + 1).padStart(2, "0")} / {String(total).padStart(2, "0")}
+          </span>
+          <button
             type="button"
-            onClick={() =>
-              scrollRef.current?.scrollBy({
-                top: 180,
-                behavior: "smooth",
-              })
-            }
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 8 }}
-            className="absolute bottom-4 left-1/2 z-10 -translate-x-1/2 rounded-full border border-white/14 bg-black/70 px-3 py-2 text-[0.62rem] uppercase tracking-[0.22em] text-white/72 backdrop-blur-md transition hover:border-white/24"
+            onClick={onExit}
+            className="link-underline text-xs text-muted transition-colors hover:text-ink"
           >
-            Scroll
-          </motion.button>
+            Back
+          </button>
+        </div>
+      </header>
+
+      <div className="scrollbar-thin min-h-0 flex-1 space-y-6 overflow-y-auto px-7 pb-7 pt-6">
+        <p className="text-[1rem] leading-[1.65] text-muted">{stop.summary}</p>
+
+        {stop.items.length ? (
+          <div className="divide-y divide-line border-t border-line">
+            {stop.items.map((item) => (
+              <div key={item.id} className="py-5">
+                <div className="flex items-baseline justify-between gap-4">
+                  <h3 className="text-[1.0625rem] font-medium leading-snug text-ink">{item.title}</h3>
+                  <span className="shrink-0 font-mono text-[0.72rem] text-faint">
+                    {formatDateRange(item)}
+                  </span>
+                </div>
+                {item.subtitle ? <p className="mt-1 text-sm text-faint">{item.subtitle}</p> : null}
+                {item.description ? (
+                  <p className="mt-2.5 text-[0.95rem] leading-[1.6] text-muted">{item.description}</p>
+                ) : null}
+                {item.achievements?.length ? (
+                  <p className="mt-2.5 text-sm text-faint">{item.achievements.join("  ·  ")}</p>
+                ) : null}
+                {item.externalLink ? (
+                  <a
+                    href={item.externalLink}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="link-underline mt-3 inline-flex items-center gap-1.5 text-xs text-accent"
+                  >
+                    Visit
+                    <span aria-hidden="true">↗</span>
+                  </a>
+                ) : null}
+              </div>
+            ))}
+          </div>
         ) : null}
-      </AnimatePresence>
-    </motion.section>
+      </div>
+
+      <footer className="flex flex-none items-center justify-between gap-3 border-t border-line px-7 py-4">
+        <button
+          type="button"
+          onClick={onPrevious}
+          className="group inline-flex items-center gap-2 text-xs text-muted transition-colors hover:text-ink"
+        >
+          <span aria-hidden="true" className="transition-transform group-hover:-translate-x-0.5">
+            ←
+          </span>
+          Prev
+        </button>
+        <button
+          type="button"
+          onClick={onNext}
+          className="group inline-flex items-center gap-2 text-xs text-ink"
+        >
+          Next
+          <span aria-hidden="true" className="text-accent transition-transform group-hover:translate-x-0.5">
+            →
+          </span>
+        </button>
+      </footer>
+    </motion.aside>
   );
 }
 
@@ -712,48 +779,51 @@ export function PersonalWebsiteExperience() {
   const reduceMotion = useReducedMotion();
   const viewportSize = useViewportSize();
   const journeyStops = useMemo(() => getJourneyStops(), []);
+  const journeyMarkers = useMemo(
+    () =>
+      journeyStops.map((stop) => ({
+        id: stop.id,
+        latitude: stop.latitude,
+        longitude: stop.longitude,
+      })),
+    [journeyStops],
+  );
+
   const [mode, setMode] = useState<ExperienceMode>("hero");
   const [currentIndex, setCurrentIndex] = useState(0);
   const [rotation, setRotation] = useState<RotationTarget>(INITIAL_ROTATION);
   const [sceneScale, setSceneScale] = useState<number>(LAYOUT.heroScale);
   const [travelTransition, setTravelTransition] = useState<TravelTransition | null>(null);
-  const [satelliteAngle, setSatelliteAngle] = useState(0);
+  const [completedArcs, setCompletedArcs] = useState<ArcLeg[]>([]);
   const [isInteracting, setIsInteracting] = useState(false);
-  const [returnMode, setReturnMode] = useState<Exclude<ExperienceMode, "contact">>("hero");
   const animationFrameRef = useRef<number | null>(null);
   const travelClearTimeoutRef = useRef<number | null>(null);
-  const dragState = useRef<{ pointerId: number | null; x: number; y: number }>({
+  const dragState = useRef<{ pointerId: number | null; x: number; y: number; moved: boolean }>({
     pointerId: null,
     x: 0,
     y: 0,
+    moved: false,
   });
 
   const currentStop = mode === "chronology" ? journeyStops[currentIndex] ?? null : null;
-  const activeEventForScene = currentStop
-    ? ({
-        ...currentStop.items[0],
-        latitude: currentStop.latitude,
-        longitude: currentStop.longitude,
-      } satisfies EventItem)
-    : null;
+  const activeMarkerId = currentStop?.id ?? null;
 
-  useEffect(() => {
-    if (mode === "contact") {
-      return;
-    }
-
-    let frame = 0;
-    let animationFrame = 0;
-
-    const tick = () => {
-      frame += reduceMotion ? LAYOUT.satelliteOrbitSpeed * 0.6 : LAYOUT.satelliteOrbitSpeed;
-      setSatelliteAngle(frame);
-      animationFrame = window.requestAnimationFrame(tick);
-    };
-
-    animationFrame = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(animationFrame);
-  }, [mode, reduceMotion]);
+  const recordLeg = (from: JourneyStop, to: JourneyStop) => {
+    setCompletedArcs((previous) => {
+      const id = `${from.id}->${to.id}`;
+      if (previous.some((leg) => leg.id === id)) {
+        return previous;
+      }
+      return [
+        ...previous,
+        {
+          id,
+          from: { latitude: from.latitude, longitude: from.longitude },
+          to: { latitude: to.latitude, longitude: to.longitude },
+        },
+      ];
+    });
+  };
 
   useEffect(() => {
     return () => {
@@ -822,6 +892,7 @@ export function PersonalWebsiteExperience() {
 
   const returnToLanding = () => {
     setTravelTransition(null);
+    setCompletedArcs([]);
     const startRotation = rotation;
     const startScale = sceneScale;
     const endRotation = alignRotationTarget(startRotation, INITIAL_ROTATION);
@@ -838,14 +909,19 @@ export function PersonalWebsiteExperience() {
     });
   };
 
-  const moveChronology = (direction: 1 | -1) => {
+  const goToStopByIndex = (nextIndex: number) => {
     if (journeyStops.length === 0) {
       return;
     }
+    if (nextIndex === currentIndex && mode === "chronology") {
+      return;
+    }
 
-    const nextIndex = (currentIndex + direction + journeyStops.length) % journeyStops.length;
     const from = journeyStops[currentIndex];
     const to = journeyStops[nextIndex];
+    if (!from || !to) {
+      return;
+    }
     const startRotation = rotation;
     const rawEndRotation =
       viewportSize.width > 0 && viewportSize.height > 0
@@ -858,22 +934,25 @@ export function PersonalWebsiteExperience() {
       window.cancelAnimationFrame(animationFrameRef.current);
       animationFrameRef.current = null;
     }
+    // A prior leg's pending "clear arc" timeout would otherwise fire mid-travel
+    // and wipe the new arc, so cancel it before starting another leg.
+    if (travelClearTimeoutRef.current) {
+      window.clearTimeout(travelClearTimeoutRef.current);
+      travelClearTimeoutRef.current = null;
+    }
 
     if (reduceMotion) {
       setCurrentIndex(nextIndex);
       setRotation(endRotation);
       setSceneScale(LAYOUT.journeyScale);
       setTravelTransition(null);
+      recordLeg(from, to);
       return;
     }
 
     const startTime = performance.now();
 
-    setTravelTransition({
-      from,
-      to,
-      progress: 0,
-    });
+    setTravelTransition({ from, to, progress: 0 });
     setSceneScale(travelFrame.scale);
 
     const step = (now: number) => {
@@ -886,11 +965,7 @@ export function PersonalWebsiteExperience() {
 
       setRotation(nextRotation);
       setSceneScale(nextScale);
-      setTravelTransition({
-        from,
-        to,
-        progress,
-      });
+      setTravelTransition({ from, to, progress });
 
       if (progress < 1) {
         animationFrameRef.current = window.requestAnimationFrame(step);
@@ -901,11 +976,8 @@ export function PersonalWebsiteExperience() {
       setCurrentIndex(nextIndex);
       setRotation(endRotation);
       setSceneScale(LAYOUT.journeyScale);
-      setTravelTransition({
-        from,
-        to,
-        progress: 1,
-      });
+      setTravelTransition({ from, to, progress: 1 });
+      recordLeg(from, to);
       travelClearTimeoutRef.current = window.setTimeout(() => {
         setTravelTransition(null);
         travelClearTimeoutRef.current = null;
@@ -915,27 +987,13 @@ export function PersonalWebsiteExperience() {
     animationFrameRef.current = window.requestAnimationFrame(step);
   };
 
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (mode === "chronology") {
-        if (event.key === "ArrowRight") {
-          moveChronology(1);
-        } else if (event.key === "ArrowLeft") {
-          moveChronology(-1);
-        } else if (event.key === "Escape") {
-          returnToLanding();
-        }
-      }
-
-      if (mode === "contact" && event.key === "Escape") {
-        setMode(returnMode);
-        setSceneScale(returnMode === "chronology" ? LAYOUT.journeyScale : LAYOUT.heroScale);
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [mode, currentIndex, reduceMotion, returnMode, journeyStops]);
+  const moveChronology = (direction: 1 | -1) => {
+    if (journeyStops.length === 0) {
+      return;
+    }
+    const nextIndex = (currentIndex + direction + journeyStops.length) % journeyStops.length;
+    goToStopByIndex(nextIndex);
+  };
 
   const handleStartJourney = () => {
     const first = journeyStops[0];
@@ -951,6 +1009,7 @@ export function PersonalWebsiteExperience() {
         : getRotationForStop(first);
     const endRotation = alignRotationTarget(startRotation, rawEndRotation);
     setTravelTransition(null);
+    setCompletedArcs([]);
 
     animateRotationOnly({
       startRotation,
@@ -964,11 +1023,39 @@ export function PersonalWebsiteExperience() {
     });
   };
 
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (mode === "chronology") {
+        if (event.key === "ArrowRight") {
+          moveChronology(1);
+        } else if (event.key === "ArrowLeft") {
+          moveChronology(-1);
+        } else if (event.key === "Escape") {
+          returnToLanding();
+        }
+      }
+
+      if (mode === "hero" && (event.key === "Enter" || event.key === " ")) {
+        const target = event.target as HTMLElement | null;
+        if (target?.tagName === "BUTTON" || target?.tagName === "A") {
+          return;
+        }
+        event.preventDefault();
+        handleStartJourney();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, currentIndex, reduceMotion, journeyStops]);
+
   const beginDrag = (pointerId: number, clientX: number, clientY: number) => {
     dragState.current = {
       pointerId,
       x: clientX,
       y: clientY,
+      moved: false,
     };
     setIsInteracting(true);
   };
@@ -977,6 +1064,10 @@ export function PersonalWebsiteExperience() {
     const previous = dragState.current;
     const deltaX = clientX - previous.x;
     const deltaY = clientY - previous.y;
+
+    if (Math.abs(deltaX) + Math.abs(deltaY) > 2) {
+      previous.moved = true;
+    }
 
     dragState.current = {
       ...previous,
@@ -996,68 +1087,39 @@ export function PersonalWebsiteExperience() {
     setIsInteracting(false);
   };
 
-  const satelliteJourneyProgress = clamp01(
-    (sceneScale - LAYOUT.heroScale) / (LAYOUT.journeyScale - LAYOUT.heroScale),
-  );
-
-  const satellitePosition = useMemo(() => {
-    const orbitX = viewportSize.width >= 900 ? viewportSize.width * 0.12 : viewportSize.width * 0.19;
-    const orbitY = viewportSize.width >= 900 ? viewportSize.height * 0.1 : viewportSize.height * 0.11;
-    const baseX = Math.cos(satelliteAngle) * orbitX;
-    const baseY = Math.sin(satelliteAngle) * orbitY - viewportSize.height * 0.01;
-    const distance = Math.hypot(baseX, baseY) || 1;
-    const directionX = baseX / distance;
-    const directionY = baseY / distance;
-    const radialExpansion = 1 + satelliteJourneyProgress * 0.95;
-    const offscreenPush = Math.max(viewportSize.width, viewportSize.height) * 0.36 * satelliteJourneyProgress;
-
-    return {
-      left:
-        viewportSize.width / 2 +
-        baseX * radialExpansion +
-        directionX * offscreenPush,
-      top:
-        viewportSize.height / 2 +
-        baseY * radialExpansion +
-        directionY * offscreenPush,
-    };
-  }, [satelliteAngle, satelliteJourneyProgress, viewportSize.height, viewportSize.width]);
-
   return (
+    <MotionConfig reducedMotion="user">
     <main className="relative min-h-screen overflow-hidden bg-canvas text-ink">
-      <div className="absolute inset-0 bg-grain opacity-70" />
-      <div className="mask-fade-bottom pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_20%_20%,rgba(255,255,255,0.06),transparent_0_32%),radial-gradient(circle_at_80%_10%,rgba(255,255,255,0.05),transparent_0_26%),radial-gradient(circle_at_50%_80%,rgba(255,255,255,0.05),transparent_0_28%)] opacity-90" />
-
-      <motion.div
-        animate={{
-          opacity: mode === "contact" ? 0.16 : 1,
-          scale: mode === "contact" ? 0.94 : 1,
+      {/* Soft "spotlight" pool behind the (transparent) globe canvas so the dark
+          sphere reads against a framed glow rather than dissolving into the void. */}
+      <div
+        className="pointer-events-none absolute inset-0 z-0"
+        style={{
+          background:
+            "radial-gradient(115% 90% at 50% 44%, #131B29 0%, #0C111C 40%, #07090F 70%, #05070B 100%)",
         }}
-        className="absolute inset-x-0 top-[7vh] z-0 text-center"
-      >
-        <p className="select-none px-4 text-[min(20vw,12rem)] font-black uppercase leading-[0.82] tracking-[-0.08em] text-white transition duration-700 md:px-10">
-          Ian Kim
-        </p>
-      </motion.div>
+        aria-hidden="true"
+      />
 
+      {/* Globe canvas */}
       <div className="absolute inset-0 z-10">
         <GlobeScene
           rotation={rotation}
           scale={sceneScale}
           reduceMotion={Boolean(reduceMotion)}
-          activeEvent={activeEventForScene}
           mode={mode}
           isInteracting={isInteracting}
           travelTransition={travelTransition}
+          completedArcs={completedArcs}
+          journeyMarkers={journeyMarkers}
+          activeMarkerId={activeMarkerId}
         />
       </div>
 
+      {/* Drag-to-rotate overlay */}
       <div
         className="absolute inset-0 z-[15]"
         onPointerDown={(event) => {
-          if (mode === "contact") {
-            return;
-          }
           beginDrag(event.pointerId, event.clientX, event.clientY);
         }}
         onPointerMove={(event) => {
@@ -1073,75 +1135,58 @@ export function PersonalWebsiteExperience() {
         }}
         onPointerLeave={endDrag}
         onPointerCancel={endDrag}
-        style={{ touchAction: "none" }}
+        style={{
+          touchAction: "none",
+          cursor: isInteracting ? "grabbing" : "grab",
+        }}
         aria-hidden="true"
       />
 
+      <TopBar mode={mode} onHome={returnToLanding} />
+
+      {/* Hero lockup */}
       <AnimatePresence>
-        {mode !== "contact" ? (
-          <motion.button
-            key="contact-satellite"
-            type="button"
-            onClick={() => {
-              setReturnMode(mode);
-              setMode("contact");
-              setSceneScale(LAYOUT.contactScale);
-            }}
-            initial={{ opacity: 0, scale: 0.8 }}
-            animate={{
-              opacity: 1 - satelliteJourneyProgress,
-              scale: 1 - satelliteJourneyProgress * 0.22,
-              x: satellitePosition.left - viewportSize.width / 2,
-              y: satellitePosition.top - viewportSize.height / 2,
-            }}
-            exit={{ opacity: 0, scale: 0.8 }}
-            transition={{
-              opacity: { duration: 0.32 },
-              scale: { duration: 0.32 },
-              x: { duration: 0.16, ease: "linear" },
-              y: { duration: 0.16, ease: "linear" },
-            }}
-            className={clsx(
-              "absolute left-1/2 top-1/2 z-30 flex h-12 w-12 items-center justify-center rounded-full border border-white/25 bg-black/60 shadow-[0_0_30px_rgba(255,255,255,0.15)] backdrop-blur-sm",
-              satelliteJourneyProgress > 0.88 && "pointer-events-none",
-            )}
-            aria-label="Open contact mode"
+        {mode === "hero" ? (
+          <motion.div
+            key="hero-lockup"
+            initial={{ opacity: 0, y: 16 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            transition={{ duration: 0.5, ease: EASE }}
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col gap-6 px-6 pb-12 md:px-12 md:pb-16"
           >
-            <span className="absolute inset-0 rounded-full border border-white/20 animate-pulseHalo" />
-            <span className="relative h-4 w-4 rounded-full bg-white/90" />
-            <span
-              className="absolute left-14 whitespace-nowrap text-[0.68rem] uppercase tracking-[0.28em] text-white/72"
-              style={{ opacity: Math.max(0, 1 - satelliteJourneyProgress * 1.35) }}
-            >
-              Contact Me
-            </span>
-          </motion.button>
+            <div className="max-w-xl">
+              <h1 className="font-serif text-[clamp(2.75rem,7vw,5.25rem)] font-normal leading-[0.95] tracking-[-0.02em] text-ink">
+                Ian Kim
+              </h1>
+              <p className="mt-4 max-w-[44ch] text-[clamp(0.95rem,1.25vw,1.125rem)] leading-[1.55] text-muted">
+                Applied &amp; computational mathematics at Caltech — a career traced, city by city, from
+                Tampa to the future.
+              </p>
+              <button
+                type="button"
+                onClick={handleStartJourney}
+                className="pointer-events-auto group mt-6 inline-flex items-center gap-2.5 text-sm font-medium text-ink"
+              >
+                <span className="link-underline">Begin the journey</span>
+                <span aria-hidden="true" className="text-accent transition-transform group-hover:translate-x-1">
+                  →
+                </span>
+              </button>
+            </div>
+          </motion.div>
         ) : null}
       </AnimatePresence>
 
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col gap-4 px-4 pb-5 pt-24 md:px-8 md:pb-8">
-        <div className="pointer-events-auto flex flex-wrap items-end justify-between gap-4">
-          <div className="max-w-2xl">
-            <h1 className="mt-3 max-w-3xl text-3xl font-semibold leading-tight text-white md:text-5xl">
-              Ian Kim&apos;s career, as seen from space.
-            </h1>
-            <p className="mt-4 max-w-2xl text-sm leading-7 text-white/60 md:text-base">
-              Start one guided journey and move stop by stop across the places that shaped the story.
-            </p>
-          </div>
+      {/* Chronology rail */}
+      <ChronologyRail
+        stops={journeyStops}
+        currentIndex={currentIndex}
+        onSelect={goToStopByIndex}
+        visible={mode === "chronology"}
+      />
 
-          {mode === "hero" ? (
-            <button
-              type="button"
-              onClick={handleStartJourney}
-              className="rounded-full border border-white/12 bg-white/8 px-5 py-3 text-xs uppercase tracking-[0.24em] text-white/82 transition hover:border-white/22 hover:bg-white/10"
-            >
-              See Ian&apos;s Journey
-            </button>
-          ) : null}
-        </div>
-      </div>
-
+      {/* Journey card */}
       <AnimatePresence mode="wait">
         {currentStop && mode === "chronology" && !travelTransition ? (
           <JourneyCard
@@ -1155,34 +1200,7 @@ export function PersonalWebsiteExperience() {
           />
         ) : null}
       </AnimatePresence>
-
-      <AnimatePresence>{mode === "contact" ? <ContactPanel onClose={() => {
-        setMode(returnMode);
-        setSceneScale(returnMode === "chronology" ? LAYOUT.journeyScale : LAYOUT.heroScale);
-      }} /> : null}</AnimatePresence>
-
-      <AnimatePresence>
-        {mode === "contact" ? (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.84 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.9 }}
-            transition={{ duration: 0.48, ease: [0.22, 1, 0.36, 1] }}
-            className="pointer-events-none absolute left-1/2 top-[32%] z-30 flex h-36 w-36 -translate-x-1/2 items-center justify-center md:left-[38%] md:top-1/2 md:h-44 md:w-44 md:-translate-y-1/2"
-          >
-            <div className="absolute inset-0 rounded-full border border-white/10 bg-[radial-gradient(circle_at_35%_35%,rgba(255,255,255,0.45),rgba(255,255,255,0.04)_55%,transparent_75%)] shadow-[0_0_80px_rgba(255,255,255,0.12)]" />
-            <div className="absolute h-28 w-28 rounded-full border border-white/15 md:h-36 md:w-36" />
-            <div className="absolute h-4 w-24 rounded-full border border-white/20 md:w-32" />
-            <div className="absolute h-24 w-4 rounded-full border border-white/20 md:h-32" />
-            <div className="h-7 w-7 rounded-full bg-white shadow-[0_0_18px_rgba(255,255,255,0.7)]" />
-          </motion.div>
-        ) : null}
-      </AnimatePresence>
-
-      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex justify-between px-4 pt-4 text-[0.68rem] uppercase tracking-[0.24em] text-white/35 md:px-8 md:pt-8">
-        <span>Desktop-first interactive prototype</span>
-        <span>{events.length} story nodes loaded</span>
-      </div>
     </main>
+    </MotionConfig>
   );
 }

@@ -1,3 +1,4 @@
+import { withBase } from "@/lib/base-path";
 import { EventItem } from "@/types/content";
 
 export const events: EventItem[] = [
@@ -7,7 +8,7 @@ export const events: EventItem[] = [
     subtitle: "Early life anchor",
     category: "personal",
     institutionName: "South Florida",
-    institutionLogo: "/logos/florida-anchor.svg",
+    institutionLogo: withBase("/logos/florida-anchor.svg"),
     locationName: "Tampa, Florida",
     latitude: 26.3683,
     longitude: -80.1289,
@@ -28,7 +29,7 @@ export const events: EventItem[] = [
     subtitle: "",
     category: "education",
     institutionName: "California Institute of Technology",
-    institutionLogo: "/logos/caltech.svg",
+    institutionLogo: withBase("/logos/caltech.svg"),
     locationName: "Pasadena, California",
     latitude: 34.1377,
     longitude: -118.1253,
@@ -50,7 +51,7 @@ export const events: EventItem[] = [
     subtitle: "Group I Worked In",
     category: "research",
     institutionName: "Caltech Research",
-    institutionLogo: "/logos/research-node.svg",
+    institutionLogo: withBase("/logos/research-node.svg"),
     locationName: "Pasadena, California",
     latitude: 34.1456,
     longitude: -118.1445,
@@ -72,7 +73,7 @@ export const events: EventItem[] = [
     subtitle: "Graduate school or next role",
     category: "personal",
     institutionName: "Next Destination",
-    institutionLogo: "/logos/future-node.svg",
+    institutionLogo: withBase("/logos/future-node.svg"),
     locationName: "Boston, Massachusetts",
     latitude: 42.3601,
     longitude: -71.0589,
@@ -93,7 +94,7 @@ export const events: EventItem[] = [
     subtitle: "A Conference I Went To",
     category: "research",
     institutionName: "A Conference I Went To",
-    institutionLogo: "/logos/future-node.svg",
+    institutionLogo: withBase("/logos/future-node.svg"),
     locationName: "Seoul, South Korea",
     latitude: 37.5117,
     longitude: 127.0592,

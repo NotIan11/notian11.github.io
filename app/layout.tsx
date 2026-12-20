@@ -3,9 +3,9 @@ import type { ReactNode } from "react";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Ian Kim",
+  title: "Ian Kim — A career, mapped.",
   description:
-    "A globe-native personal website for Ian Kim, built as an interactive geographic CV.",
+    "An interactive globe-based CV for Ian Kim — a career traced from Florida to the future.",
 };
 
 export default function RootLayout({
@@ -15,6 +15,14 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
+      <head>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
+        <link
+          rel="stylesheet"
+          href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400&display=swap"
+        />
+      </head>
       <body>{children}</body>
     </html>
   );

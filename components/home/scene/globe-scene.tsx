@@ -1,17 +1,41 @@
 "use client";
 
-import { useEffect, useMemo, useRef } from "react";
+import { withBase } from "@/lib/base-path";
+import { Suspense, useEffect, useMemo, useRef } from "react";
 import { Canvas, useFrame } from "@react-three/fiber";
 import { Line, PerspectiveCamera, Stars, useTexture } from "@react-three/drei";
 import * as THREE from "three";
 import { latLngToVector } from "@/lib/geo";
-import { EventItem, JourneyStop } from "@/types/content";
+import { JourneyStop } from "@/types/content";
 
 const GLOBE_RADIUS = 1.28;
-const ATMOSPHERE_RADIUS = 1.42;
-const MARKER_RADIUS = GLOBE_RADIUS + 0.12;
-const LAND_DOT_STEP = 0.85;
-const OCEAN_DOT_STEP = 2.4;
+const BASE_RADIUS = GLOBE_RADIUS - 0.012;
+const MARKER_RADIUS = GLOBE_RADIUS + 0.014;
+
+// Land classification + dot sampling.
+const LAND_LAT_LIMIT = 76; // drops polar ice/cloud crowding; nearest real stop is Boston (42°N)
+const LAND_LUMINANCE_MAX = 0.5; // specular map: water is bright (~1), land/ice is dark (~0)
+const DOT_LAT_STEP = 1.0;
+const DOT_LNG_BASE_STEP = 1.0;
+
+const DOT_COLOR = "#DCE3EC";
+const ACCENT = "#5B9BFF";
+const MARKER_IDLE = "#6A7382";
+const ATMOSPHERE_COLOR = "#3568B0";
+
+type GeoPoint = { latitude: number; longitude: number };
+
+type ArcLeg = {
+  id: string;
+  from: GeoPoint;
+  to: GeoPoint;
+};
+
+type JourneyMarker = {
+  id: string;
+  latitude: number;
+  longitude: number;
+};
 
 type RotationTarget = {
   latitude: number;
@@ -19,185 +43,133 @@ type RotationTarget = {
   distance: number;
 };
 
+type TravelTransition = {
+  from: JourneyStop;
+  to: JourneyStop;
+  progress: number;
+};
+
 type GlobeSceneProps = {
   rotation: RotationTarget;
   scale: number;
   reduceMotion: boolean;
-  activeEvent: EventItem | null;
-  mode: "hero" | "chronology" | "contact";
+  mode: "hero" | "chronology";
   isInteracting: boolean;
-  travelTransition: {
-    from: JourneyStop;
-    to: JourneyStop;
-    progress: number;
-  } | null;
+  travelTransition: TravelTransition | null;
+  completedArcs: ArcLeg[];
+  journeyMarkers: JourneyMarker[];
+  activeMarkerId: string | null;
 };
 
-type DotCloud = {
-  positions: Float32Array;
-  colors: Float32Array;
-};
+const atmosphereVertexShader = /* glsl */ `
+  varying vec3 vNormal;
+  varying vec3 vViewDir;
 
-type GlobePointCloud = {
-  land: DotCloud;
-  edges: DotCloud;
-  ocean: DotCloud;
-};
+  void main() {
+    vec4 worldPos = modelViewMatrix * vec4(position, 1.0);
+    vNormal = normalize(normalMatrix * normal);
+    vViewDir = normalize(-worldPos.xyz);
+    gl_Position = projectionMatrix * worldPos;
+  }
+`;
 
-function buildEarthDotCloud(image: CanvasImageSource): GlobePointCloud {
+const atmosphereFragmentShader = /* glsl */ `
+  varying vec3 vNormal;
+  varying vec3 vViewDir;
+
+  uniform vec3 uGlowColor;
+  uniform float uPower;
+  uniform float uIntensity;
+
+  void main() {
+    float facing = max(dot(vNormal, vViewDir), 0.0);
+    float fresnel = pow(1.0 - facing, uPower);
+    // Premultiply: the renderer uses premultipliedAlpha, so additive blending is
+    // blendFunc(ONE, ONE). Folding the fresnel/intensity into RGB (not just alpha)
+    // is what makes the rim a graded falloff instead of a flat cobalt wash.
+    float alpha = fresnel * uIntensity;
+    gl_FragColor = vec4(uGlowColor * alpha, alpha);
+  }
+`;
+
+/**
+ * Sample the specular water-mask into an equal-area land point cloud.
+ * Water is bright and land/ice is dark, so `luminance < 0.5` cleanly selects
+ * landmass while rejecting the bright polar ice caps and cloud bands that the
+ * old colour-based heuristic mistook for land.
+ */
+function buildLandDotPositions(image: CanvasImageSource): Float32Array {
   const canvas = document.createElement("canvas");
   canvas.width = 1024;
   canvas.height = 512;
-  const context = canvas.getContext("2d");
+  const context = canvas.getContext("2d", { willReadFrequently: true });
 
   if (!context) {
-    return {
-      land: {
-        positions: new Float32Array(),
-        colors: new Float32Array(),
-      },
-      edges: {
-        positions: new Float32Array(),
-        colors: new Float32Array(),
-      },
-      ocean: {
-        positions: new Float32Array(),
-        colors: new Float32Array(),
-      },
-    };
+    return new Float32Array();
   }
 
   context.drawImage(image, 0, 0, canvas.width, canvas.height);
-  const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-  const landPositions: number[] = [];
-  const landColors: number[] = [];
-  const edgePositions: number[] = [];
-  const edgeColors: number[] = [];
-  const oceanPositions: number[] = [];
-  const oceanColors: number[] = [];
+  const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+  const positions: number[] = [];
 
-  const getPixelData = (u: number, v: number) => {
-    const px = Math.min(canvas.width - 1, Math.max(0, Math.floor(u * (canvas.width - 1))));
-    const py = Math.min(canvas.height - 1, Math.max(0, Math.floor(v * (canvas.height - 1))));
+  const sampleLuminance = (u: number, v: number) => {
+    const px = Math.min(canvas.width - 1, Math.max(0, Math.round(u * (canvas.width - 1))));
+    const py = Math.min(canvas.height - 1, Math.max(0, Math.round(v * (canvas.height - 1))));
     const index = (py * canvas.width + px) * 4;
-    const red = pixels[index] / 255;
-    const green = pixels[index + 1] / 255;
-    const blue = pixels[index + 2] / 255;
-    const luminance = red * 0.2126 + green * 0.7152 + blue * 0.0722;
-    const warmth = red * 0.55 + green * 0.45;
-    const oceanBias = blue - warmth;
-    const saturationSpread = Math.max(red, green, blue) - Math.min(red, green, blue);
-    const landSignal = warmth - blue + saturationSpread * 0.65 + luminance * 0.28;
-    const isLand =
-      oceanBias < 0.085 &&
-      (luminance > 0.18 || saturationSpread > 0.03 || warmth > 0.24 || landSignal > 0.06);
-
-    return {
-      red,
-      green,
-      blue,
-      luminance,
-      warmth,
-      oceanBias,
-      saturationSpread,
-      landSignal,
-      isLand,
-    };
+    return (data[index] * 0.2126 + data[index + 1] * 0.7152 + data[index + 2] * 0.0722) / 255;
   };
 
-  for (let latitude = -88; latitude <= 88; latitude += LAND_DOT_STEP) {
-    for (let longitude = -180; longitude < 180; longitude += LAND_DOT_STEP) {
+  for (let latitude = -LAND_LAT_LIMIT; latitude <= LAND_LAT_LIMIT; latitude += DOT_LAT_STEP) {
+    const lngStep = DOT_LNG_BASE_STEP / Math.max(Math.cos((latitude * Math.PI) / 180), 0.2);
+    for (let longitude = -180; longitude < 180; longitude += lngStep) {
       const u = (longitude + 180) / 360;
       const v = (90 - latitude) / 180;
-      const sample = getPixelData(u, v);
 
-      if (!sample.isLand) {
+      if (sampleLuminance(u, v) >= LAND_LUMINANCE_MAX) {
         continue;
       }
 
-      const neighbors = [
-        getPixelData(u + 0.0025, v),
-        getPixelData(u - 0.0025, v),
-        getPixelData(u, v + 0.0025),
-        getPixelData(u, v - 0.0025),
-      ];
-      const edgeFactor = neighbors.filter((neighbor) => !neighbor.isLand).length / neighbors.length;
-
-      const brightness = THREE.MathUtils.clamp(
-        0.42 + sample.luminance * 0.82 + sample.saturationSpread * 0.2 + edgeFactor * 0.12,
-        0.4,
-        0.98,
-      );
-      const radialOffset = brightness * 0.024 + edgeFactor * 0.01;
-      const { x, y, z } = latLngToVector(latitude, longitude, GLOBE_RADIUS + radialOffset);
-
-      landPositions.push(x, y, z);
-      landColors.push(brightness, brightness, brightness);
-
-      if (edgeFactor > 0.24) {
-        const outlineBrightness = THREE.MathUtils.clamp(brightness + 0.26 + edgeFactor * 0.22, 0.78, 1);
-        const outlineVector = latLngToVector(latitude, longitude, GLOBE_RADIUS + radialOffset + 0.012);
-        edgePositions.push(outlineVector.x, outlineVector.y, outlineVector.z);
-        edgeColors.push(outlineBrightness, outlineBrightness, outlineBrightness);
-      }
+      const { x, y, z } = latLngToVector(latitude, longitude, GLOBE_RADIUS);
+      positions.push(x, y, z);
     }
   }
 
-  for (let latitude = -88; latitude <= 88; latitude += OCEAN_DOT_STEP) {
-    for (let longitude = -180; longitude < 180; longitude += OCEAN_DOT_STEP) {
-      const u = (longitude + 180) / 360;
-      const v = (90 - latitude) / 180;
-      const sample = getPixelData(u, v);
-
-      if (sample.isLand) {
-        continue;
-      }
-
-      const oceanBrightness = THREE.MathUtils.clamp(
-        0.1 + sample.luminance * 0.16 - sample.oceanBias * 0.05,
-        0.07,
-        0.22,
-      );
-      const radialOffset = oceanBrightness * 0.012;
-      const { x, y, z } = latLngToVector(latitude, longitude, GLOBE_RADIUS - 0.008 + radialOffset);
-
-      oceanPositions.push(x, y, z);
-      oceanColors.push(oceanBrightness, oceanBrightness, oceanBrightness);
-    }
-  }
-
-  return {
-    land: {
-      positions: new Float32Array(landPositions),
-      colors: new Float32Array(landColors),
-    },
-    edges: {
-      positions: new Float32Array(edgePositions),
-      colors: new Float32Array(edgeColors),
-    },
-    ocean: {
-      positions: new Float32Array(oceanPositions),
-      colors: new Float32Array(oceanColors),
-    },
-  };
+  return new Float32Array(positions);
 }
 
-function createCirclePoints(radius: number, segments = 160) {
-  const points: [number, number, number][] = [];
-  for (let index = 0; index <= segments; index += 1) {
-    const angle = (index / segments) * Math.PI * 2;
-    points.push([Math.cos(angle) * radius, 0, Math.sin(angle) * radius]);
+/** Soft round sprite so each point renders as a circle, not a GL square. */
+function createDiscTexture(): THREE.Texture {
+  const size = 64;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const context = canvas.getContext("2d");
+
+  if (context) {
+    const gradient = context.createRadialGradient(
+      size / 2,
+      size / 2,
+      0,
+      size / 2,
+      size / 2,
+      size / 2,
+    );
+    gradient.addColorStop(0, "rgba(255,255,255,1)");
+    gradient.addColorStop(0.5, "rgba(255,255,255,1)");
+    gradient.addColorStop(1, "rgba(255,255,255,0)");
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, size, size);
   }
-  return points;
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  return texture;
 }
 
 function normalizeVector(vector: { x: number; y: number; z: number }) {
   const length = Math.hypot(vector.x, vector.y, vector.z) || 1;
-  return {
-    x: vector.x / length,
-    y: vector.y / length,
-    z: vector.z / length,
-  };
+  return { x: vector.x / length, y: vector.y / length, z: vector.z / length };
 }
 
 function sphericalInterpolate(
@@ -229,25 +201,22 @@ function sphericalInterpolate(
   };
 }
 
-function buildFlightPathPoints(
-  transition: GlobeSceneProps["travelTransition"],
-  segments = 260,
+function buildArcPoints(
+  from: GeoPoint,
+  to: GeoPoint,
+  progress: number,
+  segments = 220,
 ): [number, number, number][] {
-  if (!transition) {
-    return [];
-  }
-
-  const clampedProgress = Math.max(0, Math.min(transition.progress, 1));
-  const startVector = latLngToVector(transition.from.latitude, transition.from.longitude, MARKER_RADIUS);
-  const endVector = latLngToVector(transition.to.latitude, transition.to.longitude, MARKER_RADIUS);
+  const clampedProgress = Math.max(0, Math.min(progress, 1));
+  const startVector = latLngToVector(from.latitude, from.longitude, MARKER_RADIUS);
+  const endVector = latLngToVector(to.latitude, to.longitude, MARKER_RADIUS);
   const sampleCount = Math.max(2, Math.ceil(segments * clampedProgress) + 1);
   const points: [number, number, number][] = [];
 
   for (let index = 0; index < sampleCount; index += 1) {
     const t = sampleCount === 1 ? 0 : (clampedProgress * index) / (sampleCount - 1);
     const surfaceVector = sphericalInterpolate(startVector, endVector, t);
-    const arcRadius = MARKER_RADIUS + Math.sin(t * Math.PI) * 0.28;
-
+    const arcRadius = MARKER_RADIUS + Math.sin(t * Math.PI) * 0.26;
     points.push([
       surfaceVector.x * arcRadius,
       surfaceVector.y * arcRadius,
@@ -258,96 +227,187 @@ function buildFlightPathPoints(
   return points;
 }
 
+function JourneyMarkerPip({
+  marker,
+  isActive,
+  reduceMotion,
+}: {
+  marker: JourneyMarker;
+  isActive: boolean;
+  reduceMotion: boolean;
+}) {
+  const coreRef = useRef<THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>>(null);
+  const ringRef = useRef<THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>>(null);
+  const pingStart = useRef<number | null>(null);
+
+  const position = useMemo(() => {
+    const v = latLngToVector(marker.latitude, marker.longitude, MARKER_RADIUS);
+    return new THREE.Vector3(v.x, v.y, v.z);
+  }, [marker.latitude, marker.longitude]);
+
+  const orientation = useMemo(() => {
+    const target = position.clone().normalize();
+    const quaternion = new THREE.Quaternion();
+    quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), target);
+    return quaternion;
+  }, [position]);
+
+  // Trigger a single radar ping when this marker becomes the active one.
+  useEffect(() => {
+    if (isActive && !reduceMotion) {
+      pingStart.current = -1; // armed; stamped with clock time on the next frame
+    } else {
+      pingStart.current = null;
+    }
+  }, [isActive, reduceMotion]);
+
+  useFrame((state, delta) => {
+    const core = coreRef.current;
+    const ring = ringRef.current;
+    if (!core || !ring) {
+      return;
+    }
+
+    const targetScale = isActive ? 1 : 0.78;
+    core.scale.setScalar(THREE.MathUtils.damp(core.scale.x, targetScale, 8, delta));
+
+    if (pingStart.current === -1) {
+      pingStart.current = state.clock.elapsedTime;
+    }
+
+    if (pingStart.current !== null && pingStart.current >= 0) {
+      const elapsed = state.clock.elapsedTime - pingStart.current;
+      const duration = 1.6;
+      if (elapsed <= duration) {
+        const t = elapsed / duration;
+        ring.scale.setScalar(1 + t * 2.6);
+        ring.material.opacity = 0.55 * (1 - t);
+      } else {
+        ring.material.opacity = 0;
+        pingStart.current = null;
+      }
+    } else {
+      ring.material.opacity = THREE.MathUtils.damp(ring.material.opacity, 0, 8, delta);
+    }
+  });
+
+  return (
+    <group position={position} quaternion={orientation}>
+      <mesh ref={coreRef}>
+        <sphereGeometry args={[isActive ? 0.016 : 0.012, 16, 16]} />
+        <meshBasicMaterial
+          color={isActive ? ACCENT : MARKER_IDLE}
+          transparent
+          opacity={isActive ? 1 : 0.55}
+          depthWrite={false}
+        />
+      </mesh>
+      <mesh ref={ringRef} position={[0, 0, 0.001]}>
+        <ringGeometry args={[0.03, 0.04, 56]} />
+        <meshBasicMaterial
+          color={ACCENT}
+          transparent
+          opacity={0}
+          side={THREE.DoubleSide}
+          depthWrite={false}
+        />
+      </mesh>
+    </group>
+  );
+}
+
+function AtmosphereGlow() {
+  const uniforms = useMemo(
+    () => ({
+      uGlowColor: { value: new THREE.Color(ATMOSPHERE_COLOR) },
+      uPower: { value: 3.4 },
+      uIntensity: { value: 0.9 },
+    }),
+    [],
+  );
+
+  return (
+    <mesh>
+      <sphereGeometry args={[GLOBE_RADIUS * 1.06, 96, 96]} />
+      <shaderMaterial
+        vertexShader={atmosphereVertexShader}
+        fragmentShader={atmosphereFragmentShader}
+        uniforms={uniforms}
+        transparent
+        side={THREE.BackSide}
+        blending={THREE.AdditiveBlending}
+        depthWrite={false}
+      />
+    </mesh>
+  );
+}
+
 function GlobeMesh({
   rotation,
   scale,
   reduceMotion,
-  activeEvent,
   mode,
   isInteracting,
   travelTransition,
+  completedArcs,
+  journeyMarkers,
+  activeMarkerId,
 }: GlobeSceneProps) {
   const groupRef = useRef<THREE.Group>(null);
-  const atmosphereRef = useRef<THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>>(null);
-  const beaconRef = useRef<THREE.Group>(null);
-  const earthTexture = useTexture("/textures/earth_atmos_2048.jpg");
-  const pointsGeometryRef = useRef<THREE.BufferGeometry | null>(null);
+  const specularTexture = useTexture(withBase("/textures/earth_specular_2048.jpg"));
+  const geometryRef = useRef<THREE.BufferGeometry | null>(null);
 
-  const dotCloud = useMemo<GlobePointCloud | null>(() => {
-    if (typeof document === "undefined" || !earthTexture.image) {
+  const discTexture = useMemo(() => {
+    if (typeof document === "undefined") {
       return null;
     }
-    return buildEarthDotCloud(earthTexture.image as CanvasImageSource);
-  }, [earthTexture.image]);
+    return createDiscTexture();
+  }, []);
 
-  const pointsGeometry = useMemo(() => {
-    if (!dotCloud) {
+  const landPositions = useMemo(() => {
+    if (typeof document === "undefined" || !specularTexture.image) {
       return null;
     }
+    return buildLandDotPositions(specularTexture.image as CanvasImageSource);
+  }, [specularTexture.image]);
 
+  const landGeometry = useMemo(() => {
+    if (!landPositions) {
+      return null;
+    }
     const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(dotCloud.land.positions, 3));
-    geometry.setAttribute("color", new THREE.BufferAttribute(dotCloud.land.colors, 3));
+    geometry.setAttribute("position", new THREE.BufferAttribute(landPositions, 3));
     geometry.computeBoundingSphere();
     return geometry;
-  }, [dotCloud]);
-
-  const edgeGeometry = useMemo(() => {
-    if (!dotCloud) {
-      return null;
-    }
-
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(dotCloud.edges.positions, 3));
-    geometry.setAttribute("color", new THREE.BufferAttribute(dotCloud.edges.colors, 3));
-    geometry.computeBoundingSphere();
-    return geometry;
-  }, [dotCloud]);
-
-  const oceanGeometry = useMemo(() => {
-    if (!dotCloud) {
-      return null;
-    }
-
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(dotCloud.ocean.positions, 3));
-    geometry.setAttribute("color", new THREE.BufferAttribute(dotCloud.ocean.colors, 3));
-    geometry.computeBoundingSphere();
-    return geometry;
-  }, [dotCloud]);
+  }, [landPositions]);
 
   useEffect(() => {
-    const previousGeometry = pointsGeometryRef.current;
-    pointsGeometryRef.current = pointsGeometry;
-
+    const previous = geometryRef.current;
+    geometryRef.current = landGeometry;
     return () => {
-      previousGeometry?.dispose();
+      previous?.dispose();
     };
-  }, [pointsGeometry]);
+  }, [landGeometry]);
 
-  const orbitRings = useMemo(
-    () => [
-      { points: createCirclePoints(GLOBE_RADIUS + 0.24), rotation: [Math.PI * 0.22, 0.2, 0.18] as const },
-      { points: createCirclePoints(GLOBE_RADIUS + 0.36), rotation: [-Math.PI * 0.28, 0.9, -0.12] as const },
-      { points: createCirclePoints(GLOBE_RADIUS + 0.18), rotation: [Math.PI * 0.44, -0.5, 0.42] as const },
-    ],
-    [],
-  );
-  const flightPathPoints = useMemo(
-    () => buildFlightPathPoints(travelTransition),
-    [travelTransition],
-  );
+  useEffect(() => () => discTexture?.dispose(), [discTexture]);
 
-  const activeVector = activeEvent
-    ? latLngToVector(activeEvent.latitude, activeEvent.longitude, MARKER_RADIUS)
-    : null;
+  const activeArcPoints = useMemo(() => {
+    if (!travelTransition) {
+      return [];
+    }
+    return buildArcPoints(travelTransition.from, travelTransition.to, travelTransition.progress);
+  }, [travelTransition]);
+
+  const cometHead = activeArcPoints.length >= 2 ? activeArcPoints[activeArcPoints.length - 1] : null;
+
+  const persistentArcs = useMemo(
+    () => completedArcs.map((leg) => ({ id: leg.id, points: buildArcPoints(leg.from, leg.to, 1) })),
+    [completedArcs],
+  );
 
   useFrame((state, delta) => {
     const group = groupRef.current;
-    const atmosphere = atmosphereRef.current;
-    const beacon = beaconRef.current;
-
-    if (!group || !atmosphere) {
+    if (!group) {
       return;
     }
 
@@ -358,137 +418,81 @@ function GlobeMesh({
     group.scale.setScalar(THREE.MathUtils.damp(group.scale.x, scale, 4.5, delta));
 
     if (!reduceMotion && mode === "hero" && !isInteracting) {
-      group.rotation.y += delta * 0.065;
-    }
-
-    atmosphere.scale.setScalar(
-      THREE.MathUtils.damp(atmosphere.scale.x, scale * 1.08, 4.5, delta),
-    );
-    atmosphere.material.opacity = THREE.MathUtils.damp(
-      atmosphere.material.opacity,
-      mode === "contact" ? 0.05 : 0.09,
-      4,
-      delta,
-    );
-
-    if (beacon) {
-      const pulse = 1 + Math.sin(state.clock.elapsedTime * 2.8) * 0.12;
-      beacon.scale.setScalar(pulse);
+      group.rotation.y += delta * 0.03;
     }
   });
 
   return (
     <>
       <group ref={groupRef}>
+        {/* Opaque base sphere: gives a crisp silhouette and occludes back-facing dots.
+            Lifted off near-black to a cool slate-navy with a low same-hue emissive
+            floor, so the single key light rakes a quiet terminator across it and the
+            unlit limb never collapses into the background void. */}
         <mesh>
-          <sphereGeometry args={[GLOBE_RADIUS - 0.018, 80, 80]} />
-          <meshBasicMaterial color="#aab2bb" transparent opacity={0.045} />
+          <sphereGeometry args={[BASE_RADIUS, 96, 96]} />
+          <meshStandardMaterial
+            color="#101B30"
+            roughness={0.94}
+            metalness={0}
+            emissive="#0A1322"
+            emissiveIntensity={0.5}
+          />
         </mesh>
 
-        {dotCloud ? (
-          <>
-            <points geometry={oceanGeometry ?? undefined}>
-              <pointsMaterial
-                size={0.017}
-                sizeAttenuation
-                transparent
-                opacity={0.3}
-                depthWrite={false}
-                vertexColors
-                blending={THREE.AdditiveBlending}
-              />
-            </points>
-            <points geometry={pointsGeometry ?? undefined}>
-              <pointsMaterial
-                size={0.024}
-                sizeAttenuation
-                transparent={false}
-                opacity={1}
-                depthWrite={false}
-                vertexColors
-                blending={THREE.AdditiveBlending}
-              />
-            </points>
-            <points geometry={edgeGeometry ?? undefined}>
-              <pointsMaterial
-                size={0.032}
-                sizeAttenuation
-                transparent
-                opacity={0.96}
-                depthWrite={false}
-                vertexColors
-                blending={THREE.AdditiveBlending}
-              />
-            </points>
-          </>
+        {landGeometry ? (
+          <points geometry={landGeometry}>
+            <pointsMaterial
+              color={DOT_COLOR}
+              size={0.02}
+              sizeAttenuation
+              alphaMap={discTexture ?? undefined}
+              transparent
+              opacity={0.96}
+              alphaTest={0.04}
+              depthWrite={false}
+              blending={THREE.NormalBlending}
+            />
+          </points>
         ) : null}
 
-        {orbitRings.map((ring, index) => (
-          <group key={index} rotation={ring.rotation}>
-            <Line
-              points={ring.points}
-              color="#d9dee3"
-              lineWidth={0.5}
-              transparent
-              opacity={0.16}
-            />
-          </group>
+        {journeyMarkers.map((marker) => (
+          <JourneyMarkerPip
+            key={marker.id}
+            marker={marker}
+            isActive={activeMarkerId === marker.id}
+            reduceMotion={reduceMotion}
+          />
         ))}
 
-        {flightPathPoints.length >= 2 ? (
+        {/* Persistent route: each completed leg stays etched as a faint thread. */}
+        {persistentArcs.map((arc) =>
+          arc.points.length >= 2 ? (
+            <Line key={arc.id} points={arc.points} color={ACCENT} lineWidth={1.1} transparent opacity={0.22} />
+          ) : null,
+        )}
+
+        {/* Active leg: draws progressively with a comet head. */}
+        {activeArcPoints.length >= 2 ? (
           <>
-            <Line
-              points={flightPathPoints}
-              color="#7fdcff"
-              lineWidth={6.8}
-              transparent
-              opacity={0.24}
-            />
-            <Line
-              points={flightPathPoints}
-              color="#c8f4ff"
-              lineWidth={4.1}
-              transparent
-              opacity={0.98}
-            />
+            <Line points={activeArcPoints} color={ACCENT} lineWidth={1.6} transparent opacity={0.9} />
+            {cometHead ? (
+              <mesh position={cometHead}>
+                <sphereGeometry args={[0.012, 14, 14]} />
+                <meshBasicMaterial color="#EAF2FF" transparent opacity={0.95} depthWrite={false} />
+              </mesh>
+            ) : null}
           </>
         ) : null}
 
-        {activeVector ? (
-          <group ref={beaconRef} position={[activeVector.x, activeVector.y, activeVector.z]}>
-            <mesh>
-              <sphereGeometry args={[0.04, 18, 18]} />
-              <meshBasicMaterial color="#ffffff" />
-            </mesh>
-            <Line
-              points={[
-                [0, 0, 0],
-                [activeVector.x * 0.12, activeVector.y * 0.12, activeVector.z * 0.12],
-              ]}
-              color="#e9edf0"
-              lineWidth={0.9}
-              transparent
-              opacity={0.75}
-            />
-          </group>
-        ) : null}
+        {/* Inside the group so the rim scales with the globe rather than floating free. */}
+        <AtmosphereGlow />
       </group>
-
-      <mesh ref={atmosphereRef}>
-        <sphereGeometry args={[ATMOSPHERE_RADIUS, 96, 96]} />
-        <meshBasicMaterial color="#d8dde2" transparent opacity={0.09} />
-      </mesh>
     </>
   );
 }
 
-function CameraRig({
-  distance,
-  mode,
-}: {
-  distance: number;
-  mode: GlobeSceneProps["mode"];
-}) {
+function CameraRig({ distance }: { distance: number }) {
   const cameraRef = useRef<THREE.PerspectiveCamera>(null);
 
   useFrame((_, delta) => {
@@ -496,8 +500,7 @@ function CameraRig({
     if (!camera) {
       return;
     }
-    const target = mode === "contact" ? distance + 0.85 : distance;
-    camera.position.z = THREE.MathUtils.damp(camera.position.z, target, 4.8, delta);
+    camera.position.z = THREE.MathUtils.damp(camera.position.z, distance, 4.8, delta);
   });
 
   return <PerspectiveCamera ref={cameraRef} makeDefault position={[0, 0, distance]} fov={22} />;
@@ -505,23 +508,24 @@ function CameraRig({
 
 export function GlobeScene(props: GlobeSceneProps) {
   return (
-    <Canvas dpr={[1, 1.8]} gl={{ antialias: true, alpha: true }}>
-      <color attach="background" args={["#020304"]} />
-      <fog attach="fog" args={["#020304", 6, 12]} />
-      <ambientLight intensity={0.94} />
-      <directionalLight position={[4, 2, 4]} intensity={1.9} color="#ffffff" />
-      <directionalLight position={[-4, -1, -2]} intensity={0.55} color="#c6d0da" />
+    <Canvas dpr={[1, 2]} gl={{ antialias: true, alpha: true }}>
+      {/* No in-scene background color: the canvas clears transparent so the page's
+          radial "spotlight" pool shows through behind the globe. */}
+      <ambientLight intensity={0.34} color="#9FB6D8" />
+      <directionalLight position={[4, 3, 4]} intensity={0.85} color="#F4F8FF" />
       <Stars
-        radius={80}
-        depth={22}
-        count={props.reduceMotion ? 1200 : 1800}
-        factor={3.2}
+        radius={90}
+        depth={28}
+        count={props.reduceMotion ? 300 : 420}
+        factor={1.6}
         saturation={0}
         fade
-        speed={props.reduceMotion ? 0 : 0.08}
+        speed={0}
       />
-      <CameraRig distance={props.rotation.distance} mode={props.mode} />
-      <GlobeMesh {...props} />
+      <CameraRig distance={props.rotation.distance} />
+      <Suspense fallback={null}>
+        <GlobeMesh {...props} />
+      </Suspense>
     </Canvas>
   );
 }

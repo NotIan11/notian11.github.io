@@ -3,3 +3,5 @@ node_modules/
 out/
 .DS_Store
 tsconfig.tsbuildinfo
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
